@@ -689,3 +689,64 @@ fn publication_does_not_replace_a_concurrent_empty_folder() {
     pipeline::publish(&staged, &output).unwrap();
     assert!(output.join("receipt").exists());
 }
+
+#[test]
+fn drum_peak_selection_compares_both_sides_and_preserves_sixty_ms_retriggers() {
+    let mut values = vec![0.; 50 * 5];
+    for (frame, value) in [(20, 0.65), (22, 0.95), (28, 0.85)] {
+        values[frame * 5] = value;
+    }
+    values[20 * 5 + 1] = 0.8;
+    let hits = models::drum_peaks(&values);
+    let kicks: Vec<_> = hits
+        .iter()
+        .filter(|h| h.voice == Voice::Kick)
+        .map(|h| (h.time, h.confidence))
+        .collect();
+    assert_eq!(kicks, [(0.22, 0.95), (0.28, 0.85)]);
+    assert!(
+        hits.iter()
+            .any(|h| h.voice == Voice::Snare && h.time == 0.20)
+    );
+}
+
+#[test]
+fn guitar_and_bass_recovery_uses_the_same_end_exclusive_frames_as_onsets() {
+    for pitch in [36, 64] {
+        for (start, end, count) in [(10, 23, 60), (0, 24, 60), (10, 34, 34), (138, 154, 170)] {
+            let mut frames = vec![0.; count * 88];
+            for frame in start..end {
+                frames[frame * 88 + pitch - 21] = 0.8;
+            }
+            for with_onset in [false, true] {
+                let mut onsets = vec![0.; frames.len()];
+                if with_onset {
+                    onsets[start * 88 + pitch - 21] = 0.95;
+                }
+                let notes = models::decode_pitch(&frames, &onsets);
+                assert_eq!(
+                    notes.len(),
+                    1,
+                    "{pitch} at {start}..{end}, onset={with_onset}"
+                );
+                assert_eq!(notes[0].start, models::pitch_frame_seconds(start));
+                assert_eq!(notes[0].end, models::pitch_frame_seconds(end));
+                assert_eq!(notes[0].pitch as usize, pitch);
+            }
+        }
+    }
+}
+
+#[test]
+fn one_extra_recovery_frame_does_not_turn_a_short_bass_harmonic_into_a_pluck() {
+    let mut frames = vec![0.; 60 * 88];
+    let mut onsets = frames.clone();
+    for t in 10..22 {
+        frames[t * 88 + 26] = 0.4;
+    }
+    assert!(models::decode_pitch(&frames, &onsets).is_empty());
+    onsets[10 * 88 + 26] = 0.9;
+    let picked = models::decode_pitch(&frames, &onsets);
+    assert_eq!(picked.len(), 1);
+    assert_eq!(picked[0].end, models::pitch_frame_seconds(22));
+}
