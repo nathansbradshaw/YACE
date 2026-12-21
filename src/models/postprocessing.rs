@@ -2,6 +2,41 @@
 use crate::mapping::{
     BassShortCandidate, DrumHit, PitchCandidateEvidence, PitchCandidateSource, PitchNote, Voice,
 };
+
+// A ringing string can trigger several onset peaks without another pluck.
+// Only join touching detections of the same pitch when the stem supports
+// the first attack, the repeat is weak, and there is no new transient.
+fn join_ringing_guitar(notes: &mut Vec<PitchCandidateEvidence>, peaks: &[crate::review::Attack]) {
+    let attacked = |t: f64| {
+        crate::review::nearest(t, peaks).is_some_and(|peak| (peak.time - t).abs() <= 0.055)
+    };
+    let mut last: [Option<usize>; 128] = [None; 128];
+    let mut kept: Vec<PitchCandidateEvidence> = Vec::with_capacity(notes.len());
+    for next in notes.drain(..) {
+        let slot = &mut last[next.candidate.pitch as usize];
+        if let Some(index) = *slot
+            && kept[index].source == PitchCandidateSource::NetworkOnset
+            && next.source == PitchCandidateSource::NetworkOnset
+            && kept[index].candidate.end == next.candidate.start
+            && next.inferred_onset_score < 0.75
+            && attacked(kept[index].candidate.start)
+            && !attacked(next.candidate.start)
+        {
+            let prior = &mut kept[index];
+            let a = prior.candidate.end - prior.candidate.start;
+            let b = next.candidate.end - next.candidate.start;
+            prior.candidate.confidence = ((a * f64::from(prior.candidate.confidence)
+                + b * f64::from(next.candidate.confidence))
+                / (a + b)) as f32;
+            prior.candidate.end = next.candidate.end;
+            continue;
+        }
+        *slot = Some(kept.len());
+        kept.push(next);
+    }
+    *notes = kept;
+}
+
 pub fn drum_peaks(activations: &[f32]) -> Vec<DrumHit> {
     drum_peaks_with_thresholds(activations, [0.22, 0.24, 0.32, 0.22, 0.30], [0.; 5])
 }
@@ -21,7 +56,6 @@ fn drum_peaks_with_thresholds(
     ];
     let mut hits = Vec::new();
     for class in 0..5 {
-        let mut last: Option<usize> = None;
         for frame in 0..frames {
             let value = activations[frame * 5 + class];
             let start = frame.saturating_sub(10);
@@ -33,13 +67,10 @@ fn drum_peaks_with_thresholds(
             if !value.is_finite() || value < minimum[class] || value < average + thresholds[class] {
                 continue;
             }
-            if (frame.saturating_sub(2)..(frame + 2).min(frames)).any(|i| {
+            if (frame.saturating_sub(2)..(frame + 3).min(frames)).any(|i| {
                 activations[i * 5 + class] > value
                     || (i < frame && activations[i * 5 + class] == value)
             }) {
-                continue;
-            }
-            if last.is_some_and(|prev| frame - prev <= 2) {
                 continue;
             }
             hits.push(DrumHit {
@@ -47,7 +78,6 @@ fn drum_peaks_with_thresholds(
                 voice: voices[class],
                 confidence: value.clamp(0.0, 1.0),
             });
-            last = Some(frame);
         }
     }
     // Keep the strongest peak in each class's suppression window.
@@ -144,7 +174,13 @@ pub fn guitar_from_activations_configured(
     source: crate::mapping::GuitarSource,
     settings: crate::detection_settings::Settings,
 ) -> GuitarPitchInference {
-    let short = recover_short_plucks_configured(&activations, pitch_audio, 40..=88, settings);
+    let short = recover_short_plucks_configured(
+        &activations,
+        pitch_audio,
+        40..=88,
+        settings,
+        source == crate::mapping::GuitarSource::Guitar,
+    );
     let (diagnostics, proposed, polyphonic_notes) =
         if source == crate::mapping::GuitarSource::Guitar {
             guitar_polyphonic::recover(
@@ -182,7 +218,7 @@ pub fn recover_short_bass_configured(
     pitch_audio: &[f32],
     settings: crate::detection_settings::Settings,
 ) -> BassPitchInference {
-    recover_short_plucks_configured(activations, pitch_audio, 24..=67, settings)
+    recover_short_plucks_configured(activations, pitch_audio, 24..=67, settings, false)
 }
 
 #[cfg(test)]
@@ -191,16 +227,17 @@ fn recover_short_plucks(
     pitch_audio: &[f32],
     pitches: std::ops::RangeInclusive<u8>,
 ) -> ShortPitchInference {
-    recover_short_plucks_configured(activations, pitch_audio, pitches, Default::default())
+    recover_short_plucks_configured(activations, pitch_audio, pitches, Default::default(), false)
 }
 fn recover_short_plucks_configured(
     activations: &PitchActivations,
     pitch_audio: &[f32],
     pitches: std::ops::RangeInclusive<u8>,
     settings: crate::detection_settings::Settings,
+    join_guitar: bool,
 ) -> ShortPitchInference {
     let duration = activations.audio.len() as f64 / 22050.;
-    let baseline = clip_pitch_candidates(
+    let mut baseline = clip_pitch_candidates(
         decode_pitch_configured(&activations.frames, &activations.onsets, settings),
         duration,
     );
@@ -212,6 +249,9 @@ fn recover_short_plucks_configured(
     .filter(|evidence| evidence.source == PitchCandidateSource::NetworkOnset)
     .collect();
     let peaks = crate::review::attacks(&activations.audio);
+    if join_guitar {
+        join_ringing_guitar(&mut baseline, &peaks);
+    }
     let mut short_candidates: Vec<_> = hypotheses
         .iter()
         .map(|evidence| {
@@ -358,7 +398,7 @@ fn decode_pitch_with_limits(
             }
             let mut end = start + 1;
             let mut below = 0;
-            while end < count - 1 && below < 11 {
+            while end < count && below < 11 {
                 if remaining[end * 88 + p] < settings.threshold(0.3) {
                     below += 1;
                 } else {
@@ -415,7 +455,7 @@ fn decode_pitch_with_limits(
         remaining[index] = 0.0;
         let mut i = middle + 1;
         let mut below = 0;
-        while i < count - 1 && below < 11 {
+        while i < count && below < 11 {
             if remaining[i * 88 + pitch] < settings.threshold(0.3) {
                 below += 1;
             } else {
@@ -426,10 +466,12 @@ fn decode_pitch_with_limits(
             }
             i += 1;
         }
-        let end = i.saturating_sub(1 + below);
+        // i is already one past the last inspected frame. Only trim the
+        // unsupported tail so recovery and onset notes both use [start, end).
+        let end = i - below;
         let mut i = middle as isize - 1;
         let mut below = 0;
-        while i > 0 && below < 11 {
+        while i >= 0 && below < 11 {
             if remaining[i as usize * 88 + pitch] < settings.threshold(0.3) {
                 below += 1;
             } else {
@@ -441,7 +483,10 @@ fn decode_pitch_with_limits(
             i -= 1;
         }
         let start = (i + 1 + below as isize).max(0) as usize;
-        if end.saturating_sub(start) <= minimum_frames || end.saturating_sub(start) > maximum_frames
+        // Frame-only evidence has no onset. Keep the original 13-frame minimum
+        // for sustained notes so the corrected endpoint cannot admit 12-frame harmonics.
+        if end.saturating_sub(start) <= minimum_frames + 1
+            || end.saturating_sub(start) > maximum_frames
         {
             continue;
         }
@@ -631,6 +676,41 @@ pub fn pitch_frame_seconds(frame: usize) -> f64 {
 
 #[cfg(test)]
 mod bass_short_tests {
+    #[test]
+    fn ringing_guitar_joins_only_unsupported_weak_repeats() {
+        let (mut input, audio) = fixture(52, 20, 60, 0.);
+        input.onsets[50 * 88 + 31] = 0.6;
+        let infer = |input, source| guitar_from_activations(input, &audio, source).candidates;
+        let copy = || PitchActivations {
+            frames: input.frames.clone(),
+            onsets: input.onsets.clone(),
+            audio: input.audio.clone(),
+        };
+        use crate::mapping::GuitarSource;
+        let other = infer(copy(), GuitarSource::Other);
+        assert_eq!(other.len(), 2);
+        let guitar = infer(copy(), GuitarSource::Guitar);
+        assert_eq!(guitar.len(), 1);
+        assert_eq!(guitar[0].candidate.start, pitch_frame_seconds(20));
+        assert_eq!(guitar[0].candidate.end, pitch_frame_seconds(80));
+
+        let mut strong = copy();
+        strong.onsets[50 * 88 + 31] = 0.9;
+        assert_eq!(infer(strong, GuitarSource::Guitar).len(), 2);
+        let mut picked = copy();
+        let frame = (pitch_frame_seconds(50) * 22050.) as usize;
+        picked.audio[frame..frame + 64].fill(0.9);
+        assert_eq!(infer(picked, GuitarSource::Guitar).len(), 2);
+        let mut gap = copy();
+        for i in 37..50 {
+            gap.frames[i * 88 + 31] = 0.;
+        }
+        assert_eq!(infer(gap, GuitarSource::Guitar).len(), 2);
+        let mut silent = copy();
+        silent.audio.fill(0.);
+        assert_eq!(infer(silent, GuitarSource::Guitar).len(), 2);
+    }
+
     use super::*;
 
     fn fixture(pitch: u8, start: usize, length: usize, phase: f64) -> (PitchActivations, Vec<f32>) {
