@@ -5,6 +5,8 @@ use crate::{
     review,
 };
 
+const PICK_DEBOUNCE: f64 = 0.140;
+
 /// Use the same 22.05 kHz spectra as the transient detector. A transient
 /// during a long decay can be tiny relative to the sound already present.
 pub(super) fn attacks(audio: &[f32], picks: &mut Vec<f64>) -> Vec<review::Attack> {
@@ -31,12 +33,94 @@ pub(super) fn attacks(audio: &[f32], picks: &mut Vec<f64>) -> Vec<review::Attack
         // Keep the first transient of a rolled pick. This debounce only
         // proposes chord regions. It never rate-limits ordinary playing.
         if renewed[frame..(frame + 7).min(renewed.len())].contains(&true)
-            && picks.last().is_none_or(|last| peak.time - last > 0.140)
+            && picks
+                .last()
+                .is_none_or(|last| peak.time - last > PICK_DEBOUNCE)
         {
             picks.push(peak.time);
         }
     }
     peaks
+}
+
+/// A ringing string can split at a small bump in the spectrum. Only join
+/// inside a sounding chord, with continuous evidence for the same pitch.
+pub(super) fn join_chord_tails(
+    candidates: &[PitchCandidateEvidence],
+    picks: &[f64],
+    peaks: &[review::Attack],
+    audio: &[f32],
+) -> Vec<PitchCandidateEvidence> {
+    let mut kept: Vec<PitchCandidateEvidence> = Vec::with_capacity(candidates.len());
+    let mut last = [None::<usize>; 256];
+    let strength = |time: f64| {
+        let first = peaks.partition_point(|p| p.time < time - 0.045);
+        peaks[first..]
+            .iter()
+            .take_while(|p| p.time <= time + 0.045)
+            .map(|p| p.strength)
+            .fold(0f32, f32::max)
+    };
+    // A quiet beat can be part of the same regular strumming pattern.
+    // Track distinct starts, ignoring the spread of a rolled chord.
+    let mut previous = None::<f64>;
+    let mut latest = None::<f64>;
+    for e in candidates {
+        let n = &e.candidate;
+        let t = n.start;
+        let pitch = n.pitch as usize;
+        let i = picks.partition_point(|&p| p < t - 0.055);
+        let regular = previous
+            .zip(latest)
+            .is_some_and(|(a, b)| ((t - b) - (b - a)).abs() <= 0.040);
+        if !regular
+            && n.pitch >= 40
+            && e.onset_score < 0.70
+            && picks.get(i).is_none_or(|&p| p > t + 0.055)
+            && last
+                .iter()
+                .flatten()
+                .filter(|&&k| {
+                    let x = &kept[k].candidate;
+                    x.pitch >= 40 && x.start <= t - 0.080 && x.end >= t
+                })
+                .take(2)
+                .count()
+                == 2
+        {
+            let current = strength(t);
+            if let Some(k) = last[pitch] {
+                let prev = &mut kept[k].candidate;
+                // A later pick can leave the old pitch ringing underneath
+                // it. Returning to that pitch is a new event, as in a trill.
+                if latest.is_some_and(|start| prev.start >= start)
+                    && prev.end == t
+                    // The pick detector ignores nearby attacks. Its silence
+                    // inside that interval cannot rule out a rapid repeat.
+                    && t - prev.start > PICK_DEBOUNCE
+                    && current < 0.5 * strength(prev.start)
+                    && super::already_ringing(audio, n)
+                {
+                    prev.end = n.end;
+                    continue;
+                }
+            }
+            // A weak recovered string without a transient can also appear mid-chord.
+            if current == 0.
+                && e.source == PitchCandidateSource::FrameRecovery
+                && e.inferred_onset_score < 0.40
+            {
+                continue;
+            }
+        }
+        if latest.is_none_or(|b| t - b > 0.060) {
+            previous = latest;
+            latest = Some(t);
+        }
+        last[pitch] = Some(kept.len());
+        kept.push(e.clone());
+    }
+    kept
 }
 
 pub(super) fn arrange(
@@ -172,7 +256,13 @@ pub(super) fn group_strings(
                 if delay > 0.075 && (strength >= 0.60 || count < 2 || near) {
                     break;
                 }
-                if delay > 0.055 && strength >= 0.75 {
+                // A low string can precede the measured pick by several frames.
+                // Keep a strong high string with it only if they share that pick.
+                if delay > 0.055
+                    && strength >= 0.75
+                    && !review::nearest(note.start, peaks)
+                        .is_some_and(|peak| peak.time == pick && (note.start - pick).abs() <= 0.045)
+                {
                     break;
                 }
                 if group.iter().any(|p| {
@@ -223,6 +313,87 @@ mod tests {
         assert_eq!(times, [0.2, 0.2, 0.2, 0.35, 0.53, 0.59]);
         assert_eq!(raw[2].candidate.start, 0.30);
     }
+    #[test]
+    fn quiet_split_extends_a_chord_but_a_new_pick_or_regular_beat_survives() {
+        let mut raw = vec![
+            tone(0.3, 0.5, 69, 0.9),
+            tone(0.3, 0.7, 62, 0.8),
+            tone(0.5, 0.7, 69, 0.58),
+        ];
+        let audio: Vec<_> = (0..11025)
+            .map(|i| (std::f32::consts::TAU * 440. * i as f32 / 11025.).sin() * 0.2)
+            .collect();
+        let peaks = [
+            review::Attack {
+                time: 0.3,
+                strength: 100.,
+            },
+            review::Attack {
+                time: 0.5,
+                strength: 30.,
+            },
+        ];
+        let joined = join_chord_tails(&raw, &[0.3], &peaks, &audio);
+        assert_eq!(joined.len(), 2);
+        assert_eq!(joined[0].candidate.end, 0.7);
+        assert_eq!(raw[0].candidate.end, 0.5);
+        assert_eq!(join_chord_tails(&raw, &[0.3, 0.5], &peaks, &audio).len(), 3);
+        let mut picked = audio.clone();
+        for x in &mut picked[5513..] {
+            *x *= 3.;
+        }
+        assert_eq!(join_chord_tails(&raw, &[0.3], &peaks, &picked).len(), 3);
+        let mut fast = raw.clone();
+        fast[0].candidate.end = 0.42;
+        fast[2].candidate.start = 0.42;
+        assert_eq!(join_chord_tails(&fast, &[0.3], &peaks, &audio).len(), 3);
+
+        let mut alternating = raw.clone();
+        alternating.insert(2, tone(0.42, 0.62, 71, 0.95));
+        assert_eq!(
+            join_chord_tails(&alternating, &[0.3, 0.42], &peaks, &audio).len(),
+            4
+        );
+        raw.insert(0, tone(0.1, 0.25, 62, 0.8));
+        assert_eq!(join_chord_tails(&raw, &[0.1, 0.3], &peaks, &audio).len(), 4);
+    }
+
+    #[test]
+    fn weak_frame_needs_a_sounding_chord_and_no_local_attack_to_be_ignored() {
+        let raw = vec![
+            tone(0.2, 0.7, 50, 0.9),
+            tone(0.21, 0.7, 57, 0.8),
+            tone(0.4, 0.65, 69, 0.21),
+        ];
+        let peaks = [review::Attack {
+            time: 0.4,
+            strength: 1.,
+        }];
+        assert_eq!(join_chord_tails(&raw, &[], &[], &[]).len(), 2);
+        assert_eq!(join_chord_tails(&raw[1..], &[], &[], &[]).len(), 2);
+        assert_eq!(join_chord_tails(&raw, &[], &peaks, &[]).len(), 3);
+    }
+
+    #[test]
+    fn early_bass_and_late_high_strings_share_one_pick() {
+        let raw = vec![
+            tone(0.36, 0.5, 45, 0.52),
+            tone(0.41, 0.6, 52, 0.65),
+            tone(0.43, 0.6, 67, 0.81),
+        ];
+        let mut notes: Vec<_> = raw.iter().map(|e| e.candidate.clone()).collect();
+        group_strings(
+            &mut notes,
+            &[0.4],
+            &raw,
+            &[review::Attack {
+                time: 0.4,
+                strength: 1.,
+            }],
+        );
+        assert!(notes.iter().all(|n| n.start == 0.4));
+    }
+
     fn tone(start: f64, end: f64, pitch: u8, onset_score: f32) -> PitchCandidateEvidence {
         PitchCandidateEvidence {
             candidate: PitchNote {

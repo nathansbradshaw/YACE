@@ -300,11 +300,15 @@ pub fn guitar_from_activations_configured(
             .total_cmp(&b.candidate.start)
             .then(a.candidate.pitch.cmp(&b.candidate.pitch))
     });
-    let mut notes =
-        guitar_strums::arrange(&candidates, &picks, activations.audio.len() as f64 / 22050.);
-    if let Some(peaks) = transients {
+    let duration = activations.audio.len() as f64 / 22050.;
+    let notes = if let Some(peaks) = transients {
+        let linked = guitar_strums::join_chord_tails(&candidates, &picks, &peaks, pitch_audio);
+        let mut notes = guitar_strums::arrange(&linked, &picks, duration);
         guitar_strums::group_strings(&mut notes, &picks, &candidates, &peaks);
-    }
+        notes
+    } else {
+        guitar_strums::arrange(&candidates, &picks, duration)
+    };
     GuitarPitchInference {
         notes,
         candidates,
