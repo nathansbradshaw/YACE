@@ -35,6 +35,119 @@ mod tests {
     }
     use super::*;
     #[test]
+    fn weak_onset_on_a_continuous_string_needs_a_new_attack() {
+        use crate::mapping::GuitarSource::Guitar;
+        // A partial at 0.04 against a 0.25 fundamental explains only about
+        // 2.5% of the signal. That is too weak to overrule a network pick.
+        assert_eq!(chord_draft(Guitar, false, false, 0.55, true, 0.04).len(), 2);
+        let ringing = chord_draft(Guitar, false, false, 0.55, true, 0.075);
+        assert_eq!(ringing.len(), 1);
+        assert_eq!(ringing[0].candidate.pitch, 52);
+        assert_eq!(chord_draft(Guitar, false, true, 0.55, true, 0.075).len(), 2);
+        assert_eq!(chord_draft(Guitar, true, false, 0.55, true, 0.075).len(), 2);
+    }
+
+    #[test]
+    fn phase_restart_at_equal_volume_protects_a_second_pick() {
+        let note = crate::mapping::PitchNote {
+            start: 0.5,
+            end: 0.8,
+            pitch: 64,
+            confidence: 0.55,
+        };
+        for (reset, continuous) in [(0., true), (1.5, false)] {
+            let audio: Vec<_> = (0..11025)
+                .map(|i| {
+                    let t = i as f64 / 11025.;
+                    let phase = TAU * frequency(note.pitch) * t;
+                    (0.1 * (phase + if t >= note.start { reset } else { 0. }).sin()) as f32
+                })
+                .collect();
+            assert_eq!(super::super::continuous_partial(&audio, &note), continuous);
+        }
+        assert!(!super::super::continuous_partial(&[], &note));
+    }
+
+    // The upper octave is audible from the first pick, but its activation
+    // slowly crosses the frame threshold much later. Control the broadband
+    // transient independently to simulate a soft pick missed by that detector.
+    fn chord_draft(
+        source: crate::mapping::GuitarSource,
+        new_pick: bool,
+        transient: bool,
+        onset: f32,
+        ringing: bool,
+        upper_level: f64,
+    ) -> Vec<PitchCandidateEvidence> {
+        let mut input = PitchActivations {
+            frames: vec![0.; 150 * 88],
+            onsets: vec![0.; 150 * 88],
+            audio: vec![0.; 2 * 22050],
+        };
+        let start = pitch_frame_seconds(15);
+        let later = pitch_frame_seconds(60);
+        for frame in 15..if ringing { 110 } else { 42 } {
+            input.frames[frame * 88 + 31] = 0.85;
+        }
+        input.onsets[15 * 88 + 31] = 0.92;
+        for frame in 55..92 {
+            input.frames[frame * 88 + 43] = (0.07 * (frame - 54) as f32).min(0.4);
+        }
+        input.onsets[59 * 88 + 43] = onset;
+        input.audio[(start * 22050.) as usize] = 1.;
+        if transient {
+            input.audio[(later * 22050.) as usize] = 0.3;
+        }
+        let audio: Vec<_> = (0..22050)
+            .map(|i| {
+                let t = i as f64 / 11025.;
+                let phase = TAU * frequency(52) * t;
+                let upper = if new_pick && t >= later {
+                    3. * upper_level
+                } else {
+                    upper_level
+                };
+                (0.25 * phase.sin() + upper * (2. * phase).sin()) as f32
+            })
+            .collect();
+        super::super::guitar_from_activations(input, &audio, source).candidates
+    }
+
+    #[test]
+    fn delayed_overtone_does_not_retrigger_a_ringing_guitar_chord() {
+        use crate::mapping::GuitarSource::*;
+        let draft = chord_draft(Guitar, false, false, 0., true, 0.04);
+        assert_eq!(draft.len(), 1);
+        assert_eq!(draft[0].candidate.pitch, 52);
+        assert_eq!(draft[0].candidate.end, pitch_frame_seconds(110));
+        for source in [Other, Piano] {
+            let unfiltered = chord_draft(source, false, false, 0., true, 0.04);
+            assert_eq!(unfiltered.len(), 2);
+            assert_eq!(unfiltered[1].source, PitchCandidateSource::FrameRecovery);
+        }
+    }
+
+    #[test]
+    fn quiet_new_pitch_transient_onset_pick_and_post_rest_note_survive() {
+        use crate::mapping::GuitarSource::Guitar;
+        for (pick, transient, onset, ringing) in [
+            (true, false, 0., true),
+            (false, true, 0., true),
+            (false, false, 0.72, true),
+            (false, false, 0.41, true),
+            (false, false, 0., false),
+        ] {
+            let notes = chord_draft(Guitar, pick, transient, onset, ringing, 0.04);
+            assert_eq!(
+                notes.len(),
+                2,
+                "pick={pick}, transient={transient}, onset={onset}, ringing={ringing}"
+            );
+            assert_eq!(notes[1].candidate.pitch, 64);
+        }
+    }
+
+    #[test]
     #[ignore = "requires explicit exposed GUITAR_REPLAY_* paths; no model inference"]
     fn replay_exposed_network_evidence() {
         use std::{fs, path::Path};
