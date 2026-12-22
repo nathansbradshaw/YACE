@@ -758,3 +758,23 @@ errors, tempo changes, recording offset and MIDI round-trip. A revised promotion
 protocol must be declared before fresh material is evaluated. Neither this
 measurement correction nor the exposed-data replays promote a new backend or
 establish listening/game acceptance.
+
+## Listen for octave errors in a solo stem
+
+Run the offline experiment with FFmpeg available and keep the report outside Git.
+
+```sh
+cargo run --locked --no-default-features --example vocal_octave_check -- "/path/to/vocals.wav" > "$HOME/vocal-octaves.json"
+```
+
+Compare `baseline` and `trial` at the times in `changes`. Each lists candidate
+pitches on the recording clock before chart export. The trial keeps every
+boundary and gap. A dominant second harmonic can fool both pitch detectors.
+The trial proposes one octave lower only for notes with at least eight frames
+where two thirds of all frames agree with the original pitch and give the
+doubled period a correlation of at least 0.92 and an advantage of at least
+0.04. Missing and conflicting frames count against the change.
+
+These thresholds are experimental. Overlapping singers or instrumental bleed
+can also produce that pattern. Listen before accepting any change. The tool
+leaves the editor, recordings and project files untouched.
