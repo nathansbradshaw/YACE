@@ -611,11 +611,7 @@ pub fn transcribe_with_isolation(
             options.guitar_source,
             options.detection,
         )?;
-        out.guitar = inference
-            .candidates
-            .iter()
-            .map(|c| c.candidate.clone())
-            .collect();
+        out.guitar = inference.notes;
         out.guitar_candidates = inference.candidates;
         out.guitar_short_candidates = inference.short_candidates;
         out.guitar_polyphonic_notes = inference.polyphonic_notes;

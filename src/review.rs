@@ -26,6 +26,14 @@ pub struct Attack {
 /// Positive spectral flux, independent of either transcription network.
 /// 1024-sample centered Hann windows, 220-sample hops at 22.05 kHz.
 pub fn attacks(audio: &[f32]) -> Vec<Attack> {
+    attacks_with_spectra(audio, |_| {})
+}
+
+/// Share the existing FFT with the guitar strum detector.
+pub(crate) fn attacks_with_spectra(
+    audio: &[f32],
+    mut observe: impl FnMut(&[Complex<f32>]),
+) -> Vec<Attack> {
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(1024);
     let mut previous = vec![0.0f32; 513];
@@ -45,6 +53,7 @@ pub fn attacks(audio: &[f32]) -> Vec<Attack> {
             );
         }
         fft.process(&mut buffer);
+        observe(&buffer);
         let mut value = 0.0;
         for bin in 2..465 {
             let magnitude = (1.0 + buffer[bin].norm() * 10.0).ln();

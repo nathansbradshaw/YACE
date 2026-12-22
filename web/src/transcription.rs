@@ -106,11 +106,7 @@ pub async fn instruments_configured(
             guitar_source,
             settings,
         );
-        out.guitar = inference
-            .candidates
-            .iter()
-            .map(|e| e.candidate.clone())
-            .collect();
+        out.guitar = inference.notes;
         out.guitar_candidates = inference.candidates;
         out.guitar_short_candidates = inference.short_candidates;
         out.guitar_polyphonic_notes = inference.polyphonic_notes;

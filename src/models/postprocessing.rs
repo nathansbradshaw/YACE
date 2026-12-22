@@ -246,8 +246,12 @@ mod guitar_coverage_tests;
 mod guitar_harmonics;
 #[path = "guitar_polyphonic.rs"]
 mod guitar_polyphonic;
+#[path = "guitar_strums.rs"]
+mod guitar_strums;
 
 pub struct GuitarPitchInference {
+    /// Playable strums. The original pitch evidence stays available in candidates.
+    pub notes: Vec<PitchNote>,
     pub candidates: Vec<PitchCandidateEvidence>,
     pub short_candidates: Vec<BassShortCandidate>,
     pub polyphonic_notes: Vec<crate::mapping::GuitarPolyphonicNote>,
@@ -267,12 +271,15 @@ pub fn guitar_from_activations_configured(
     source: crate::mapping::GuitarSource,
     settings: crate::detection_settings::Settings,
 ) -> GuitarPitchInference {
+    let mut picks = Vec::new();
+    let transients = (source == crate::mapping::GuitarSource::Guitar)
+        .then(|| guitar_strums::attacks(&activations.audio, &mut picks));
     let short = recover_short_plucks_configured(
         &activations,
         pitch_audio,
         40..=88,
         settings,
-        source == crate::mapping::GuitarSource::Guitar,
+        transients.as_deref(),
     );
     let (diagnostics, proposed, polyphonic_notes) =
         if source == crate::mapping::GuitarSource::Guitar {
@@ -293,7 +300,13 @@ pub fn guitar_from_activations_configured(
             .total_cmp(&b.candidate.start)
             .then(a.candidate.pitch.cmp(&b.candidate.pitch))
     });
+    let mut notes =
+        guitar_strums::arrange(&candidates, &picks, activations.audio.len() as f64 / 22050.);
+    if let Some(peaks) = transients {
+        guitar_strums::group_strings(&mut notes, &picks, &candidates, &peaks);
+    }
     GuitarPitchInference {
+        notes,
         candidates,
         short_candidates: short.short_candidates,
         polyphonic_notes,
@@ -311,7 +324,7 @@ pub fn recover_short_bass_configured(
     pitch_audio: &[f32],
     settings: crate::detection_settings::Settings,
 ) -> BassPitchInference {
-    recover_short_plucks_configured(activations, pitch_audio, 24..=67, settings, false)
+    recover_short_plucks_configured(activations, pitch_audio, 24..=67, settings, None)
 }
 
 #[cfg(test)]
@@ -320,14 +333,14 @@ fn recover_short_plucks(
     pitch_audio: &[f32],
     pitches: std::ops::RangeInclusive<u8>,
 ) -> ShortPitchInference {
-    recover_short_plucks_configured(activations, pitch_audio, pitches, Default::default(), false)
+    recover_short_plucks_configured(activations, pitch_audio, pitches, Default::default(), None)
 }
 fn recover_short_plucks_configured(
     activations: &PitchActivations,
     pitch_audio: &[f32],
     pitches: std::ops::RangeInclusive<u8>,
     settings: crate::detection_settings::Settings,
-    join_guitar: bool,
+    guitar_peaks: Option<&[crate::review::Attack]>,
 ) -> ShortPitchInference {
     let duration = activations.audio.len() as f64 / 22050.;
     let mut baseline = clip_pitch_candidates(
@@ -341,11 +354,15 @@ fn recover_short_plucks_configured(
     .into_iter()
     .filter(|evidence| evidence.source == PitchCandidateSource::NetworkOnset)
     .collect();
-    let peaks = crate::review::attacks(&activations.audio);
-    if join_guitar {
-        join_ringing_guitar(&mut baseline, &peaks);
-        suppress_ringing_guitar(&mut baseline, &peaks, pitch_audio);
-    }
+    let detected;
+    let peaks = if let Some(peaks) = guitar_peaks {
+        join_ringing_guitar(&mut baseline, peaks);
+        suppress_ringing_guitar(&mut baseline, peaks, pitch_audio);
+        peaks
+    } else {
+        detected = crate::review::attacks(&activations.audio);
+        &detected
+    };
     let mut short_candidates: Vec<_> = hypotheses
         .iter()
         .map(|evidence| {
@@ -354,7 +371,7 @@ fn recover_short_plucks_configured(
                 &baseline,
                 &hypotheses,
                 pitch_audio,
-                &peaks,
+                peaks,
                 &pitches,
             );
             BassShortCandidate {
