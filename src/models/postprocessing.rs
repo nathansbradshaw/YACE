@@ -37,6 +37,99 @@ fn join_ringing_guitar(notes: &mut Vec<PitchCandidateEvidence>, peaks: &[crate::
     *notes = kept;
 }
 
+// A strongly ringing partial can swell even without a new pick. Check
+// its phase on both sides of the proposed onset and across the boundary.
+fn continuous_partial(audio: &[f32], note: &PitchNote) -> bool {
+    use std::f64::consts::TAU;
+    let f = guitar_harmonics::frequency(note.pitch);
+    let mut prior = None;
+    let mut harmonic = 0;
+    for offset in [-0.048, -0.016, 0.016, 0.048] {
+        let Some(fit) = guitar_harmonics::fit(audio, note.start + offset, &[f, 2. * f]) else {
+            return false;
+        };
+        if prior.is_none() {
+            harmonic = usize::from(fit.power[1] > fit.power[0]);
+        }
+        if fit.explained < 0.05 || fit.power[harmonic] < fit.power[1 - harmonic] {
+            return false;
+        }
+        let phase = fit.phase[harmonic];
+        if let Some((last, power, fundamental)) = prior {
+            let advance = TAU * f * (harmonic + 1) as f64 * 0.032;
+            if guitar_harmonics::wrap(phase - last - advance).abs() > 0.55
+                || fit.power[0] > 2. * fundamental + 0.05 * power
+                || !(0.5..=2.0).contains(&(fit.power[harmonic] / power))
+            {
+                return false;
+            }
+        }
+        prior = Some((phase, fit.power[harmonic], fit.power[0]));
+    }
+    true
+}
+
+// Frame recovery can rediscover a partial of a sustained chord long after
+// the pick. Check the candidate pitch itself so a quiet new string can
+// survive even when there is no broadband transient.
+fn already_ringing(audio: &[f32], note: &PitchNote) -> bool {
+    let f = guitar_harmonics::frequency(note.pitch);
+    let fit = |t| guitar_harmonics::fit(audio, t, &[f, 2. * f]);
+    let Some(before) = fit(note.start - 0.040) else {
+        return false;
+    };
+    // Require measurable support before the proposed attack. A doubling
+    // of power (3 dB) in either post-attack window protects a new pluck.
+    let power = before.power.iter().sum::<f64>();
+    before.explained >= 0.01
+        && [0.025, 0.065].into_iter().all(|offset| {
+            fit(note.start + offset).is_some_and(|after| {
+                after.power.iter().sum::<f64>() < 2. * power
+                    && after.power[0] < 2. * before.power[0] + 0.05 * power
+            })
+        })
+}
+
+fn suppress_ringing_guitar(
+    notes: &mut Vec<PitchCandidateEvidence>,
+    peaks: &[crate::review::Attack],
+    audio: &[f32],
+) {
+    // Sweep the start-sorted notes once. Only a previous network onset
+    // can establish a sustain, never a chain of recovered fragments.
+    let anchors: Vec<_> = notes
+        .iter()
+        .filter(|e| e.source == PitchCandidateSource::NetworkOnset && e.candidate.pitch >= 40)
+        .map(|e| (e.candidate.start, e.candidate.end))
+        .collect();
+    let mut anchors = anchors.into_iter().peekable();
+    let mut sustained_until = 0.0_f64;
+    notes.retain(|e| {
+        let n = &e.candidate;
+        while let Some((_, end)) = anchors.next_if(|(start, _)| *start <= n.start - 0.080) {
+            sustained_until = sustained_until.max(end);
+        }
+        if !(40..=88).contains(&n.pitch)
+            || sustained_until < n.start + 0.025
+            || crate::review::nearest(n.start, peaks)
+                .is_none_or(|peak| (peak.time - n.start).abs() <= 0.065)
+        {
+            return true;
+        }
+        match e.source {
+            // Preserve borderline onset evidence, even for a frame-only note.
+            PitchCandidateSource::FrameRecovery if e.inferred_onset_score < 0.40 => {
+                !already_ringing(audio, n) && !continuous_partial(audio, n)
+            }
+            // An explicit model onset needs stronger evidence to overrule it.
+            PitchCandidateSource::NetworkOnset if e.inferred_onset_score < 0.60 => {
+                !continuous_partial(audio, n)
+            }
+            _ => true,
+        }
+    });
+}
+
 pub fn drum_peaks(activations: &[f32]) -> Vec<DrumHit> {
     drum_peaks_with_thresholds(activations, [0.22, 0.24, 0.32, 0.22, 0.30], [0.; 5])
 }
@@ -251,6 +344,7 @@ fn recover_short_plucks_configured(
     let peaks = crate::review::attacks(&activations.audio);
     if join_guitar {
         join_ringing_guitar(&mut baseline, &peaks);
+        suppress_ringing_guitar(&mut baseline, &peaks, pitch_audio);
     }
     let mut short_candidates: Vec<_> = hypotheses
         .iter()
