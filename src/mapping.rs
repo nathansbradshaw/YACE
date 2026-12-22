@@ -893,6 +893,9 @@ pub fn bass_attack_sources(events: &[PitchNote], timing: &TempoMap) -> PitchSour
     pitched_with_sources(events, timing, 3, true).1
 }
 
+/// Maximum spread of string starts treated as one guitar attack.
+pub(crate) const GUITAR_CHORD_WINDOW: f64 = 0.025;
+
 pub fn guitar_attack_sources(events: &[PitchNote], timing: &TempoMap) -> PitchSources {
     pitched_with_sources(events, timing, 3, false).1
 }
@@ -958,10 +961,19 @@ fn pitched_with_sources(
     // live timing or an existing author's tempo map.
     for n in events {
         if let Some(tick) = timing.tick(n.start) {
-            let nearest = grouped.range(..=tick).next_back().map(|(t, _)| *t);
-            let group = nearest
-                .filter(|t| timing.seconds(tick) - timing.seconds(*t) <= 0.025)
-                .unwrap_or(tick);
+            // Rounding the two ends independently can turn a 23 ms
+            // strum into two ticks more than 25 ms apart. Compare guitar
+            // string starts in audio time, anchored to the first string.
+            let group = grouped
+                .last_key_value()
+                .filter(|(t, chord)| {
+                    if bass {
+                        timing.seconds(tick) - timing.seconds(**t) <= 0.025
+                    } else {
+                        n.start <= chord[0].start + GUITAR_CHORD_WINDOW
+                    }
+                })
+                .map_or(tick, |(&t, _)| t);
             grouped.entry(group).or_default().push(n);
         }
     }
@@ -1058,6 +1070,43 @@ fn pitched_with_sources(
     }
     out.sort();
     (out, sources)
+}
+
+#[cfg(test)]
+mod guitar_timing_tests {
+    use super::*;
+
+    #[test]
+    fn low_resolution_ticks_cannot_split_a_chord_or_chain_its_next_attack() {
+        let note = |start, pitch| PitchNote {
+            start,
+            end: 1.3,
+            pitch,
+            confidence: 0.9,
+        };
+        let notes = [note(1.0, 40), note(1.024, 47), note(1.043, 52)];
+        for resolution in [96, 192, 480, 960] {
+            let timing = TempoMap::new(resolution, 0., vec![]).unwrap();
+            let attacks = guitar_attack_sources(&notes, &timing);
+            let first = timing.tick(1.).unwrap();
+            assert_eq!(attacks.len(), 2);
+            assert_eq!(attacks[&first].len(), 2);
+            assert_eq!(attacks[&first][1].1.start, 1.024);
+            assert!(attacks.contains_key(&timing.tick(1.043).unwrap()));
+        }
+    }
+
+    #[test]
+    fn rounding_inwards_cannot_merge_two_separate_attacks() {
+        let timing = TempoMap::new(96, 0., vec![]).unwrap();
+        let notes = [1.003, 1.029].map(|start| PitchNote {
+            start,
+            end: 1.3,
+            pitch: 50,
+            confidence: 0.9,
+        });
+        assert_eq!(guitar_attack_sources(&notes, &timing).len(), 2);
+    }
 }
 
 #[cfg(test)]

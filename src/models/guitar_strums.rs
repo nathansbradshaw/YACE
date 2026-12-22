@@ -1,7 +1,7 @@
 //! Turn a slow, ringing chord into one playable strum. Keep the model's
 //! individual pitch candidates intact for transcription review.
 use crate::{
-    mapping::{PitchCandidateEvidence, PitchCandidateSource, PitchNote},
+    mapping::{GUITAR_CHORD_WINDOW, PitchCandidateEvidence, PitchCandidateSource, PitchNote},
     review,
 };
 
@@ -43,8 +43,95 @@ pub(super) fn attacks(audio: &[f32], picks: &mut Vec<f64>) -> Vec<review::Attack
     peaks
 }
 
-/// A ringing string can split at a small bump in the spectrum. Only join
-/// inside a sounding chord, with continuous evidence for the same pitch.
+// Pitch analysis uses 11.025 kHz mono audio on both clients.
+fn energy(samples: &[f32]) -> f32 {
+    samples.iter().map(|v| v * v).sum()
+}
+
+/// An uninterrupted decay can produce new model onsets at window boundaries,
+/// even several seconds after the last real strum. Compare 200 ms windows
+/// against that strum and against the immediate lead-in. A rise of 3 dB
+/// protects a soft re-entry unless the signal is down by more than 50 dB.
+fn fading(audio: &[f32], start: f64, time: f64) -> bool {
+    let power = |at: f64| {
+        let first = (at * 11025.).round() as usize;
+        audio.get(first..first + 2205).map(energy)
+    };
+    let (Some(anchor), Some(prior), Some(now)) =
+        (power(start), power(time - 0.28), power(time - 0.08))
+    else {
+        return false;
+    };
+    now < anchor * 0.00001 || (now < anchor * 0.20 && now < prior * 2.)
+}
+
+/// Muting the strings can trigger several apparent notes as power falls.
+/// Require a drop of at least 6 dB across the proposed attack that persists
+/// in the following 50 ms. Missing samples never count as a drop.
+fn releasing(audio: &[f32], time: f64) -> bool {
+    const BLOCK: usize = 551;
+    let at = (time * 11025.).round() as usize;
+    let Some(window) = at
+        .checked_sub(2 * BLOCK)
+        .and_then(|start| audio.get(start..at + 2 * BLOCK))
+    else {
+        return false;
+    };
+    let before = energy(&window[..BLOCK]);
+    let lead = energy(&window[BLOCK..2 * BLOCK]);
+    let attack = energy(&window[2 * BLOCK..3 * BLOCK]);
+    let after = energy(&window[3 * BLOCK..]);
+    attack < before * 0.25 && after < before * 0.25 && attack < lead * 0.6
+}
+
+/// A weak cluster can mark the end of a chord instead of a new pick.
+/// Require two distinct pitches in the preceding stroke. A single fresh
+/// string, including a quiet attack on the expected beat, protects the group.
+fn muted_chord(
+    audio: &[f32],
+    prior: &[PitchCandidateEvidence],
+    incoming: &[PitchCandidateEvidence],
+    previous: Option<f64>,
+    start: f64,
+    strength: impl Fn(f64) -> f32,
+) -> bool {
+    let t = incoming[0].candidate.start;
+    if !(PICK_DEBOUNCE..0.8).contains(&(t - start)) || !releasing(audio, t) {
+        return false;
+    }
+    // The model can place a quiet chord change slightly behind the beat.
+    if let Some(prev) = previous {
+        let beat = start + (start - prev);
+        if (t - beat).abs() <= 0.075 && strength(beat) > 0. {
+            return false;
+        }
+    }
+    let mut pitches = prior
+        .iter()
+        .rev()
+        .take_while(|e| e.candidate.start >= start)
+        .map(|e| e.candidate.pitch)
+        .filter(|&p| p >= 40);
+    let Some(first) = pitches.next() else {
+        return false;
+    };
+    // An octave alone may be a harmonic of a solo note.
+    if !pitches.any(|pitch| pitch % 12 != first % 12) {
+        return false;
+    }
+    incoming
+        .iter()
+        .take_while(|other| other.candidate.start - t <= GUITAR_CHORD_WINDOW)
+        .all(|other| {
+            let p = &other.candidate;
+            other.onset_score < 0.60
+                && (other.source != PitchCandidateSource::NetworkOnset || p.confidence < 0.50)
+                && (strength(p.start) == 0. || super::already_ringing(audio, p))
+        })
+}
+
+/// Suppress spurious model starts during fades and chord releases. Only
+/// extend a string when there is contiguous evidence for its pitch.
 pub(super) fn join_chord_tails(
     candidates: &[PitchCandidateEvidence],
     picks: &[f64],
@@ -69,15 +156,46 @@ pub(super) fn join_chord_tails(
         let n = &e.candidate;
         let t = n.start;
         let pitch = n.pitch as usize;
+        if n.pitch >= 40
+            && e.onset_score < 0.75
+            && let Some(s) = latest
+            && t - s >= 1.
+            && review::nearest(t, peaks).is_none_or(|p| (p.time - t).abs() > 0.10)
+            && fading(audio, s, t)
+        {
+            if let Some(k) = last[pitch] {
+                let held = &mut kept[k].candidate;
+                if held.end + 0.025 >= t {
+                    held.end = held.end.max(n.end);
+                }
+            }
+            continue;
+        }
         let recovered = e.source == PitchCandidateSource::FrameRecovery;
         let chord_age = if recovered { 0.060 } else { 0.080 };
         let i = picks.partition_point(|&p| p < t - 0.055);
+        let no_pick = picks.get(i).is_none_or(|&p| p > t + 0.055);
+        if n.pitch >= 40
+            && e.onset_score < 0.60
+            && no_pick
+            && let Some(start) = latest
+            && muted_chord(
+                audio,
+                &kept,
+                &candidates[index..],
+                previous,
+                start,
+                strength,
+            )
+        {
+            continue;
+        }
         let regular = previous
             .zip(latest)
             .is_some_and(|(a, b)| ((t - b) - (b - a)).abs() <= 0.040);
         if n.pitch >= 40
             && e.onset_score < 0.70
-            && picks.get(i).is_none_or(|&p| p > t + 0.055)
+            && no_pick
             && last
                 .iter()
                 .flatten()
@@ -261,15 +379,8 @@ pub(super) fn group_strings(
             }
             let delay = note.start - anchor;
             let group = &notes[first..first + count];
-            if delay > 0.025 {
-                let k = candidates.partition_point(|e| e.candidate.start < note.start);
-                // Preserve newly picked notes. Only a weak late string without
-                // its own transient can join an already established chord.
-                let strength = candidates[k..]
-                    .iter()
-                    .take_while(|e| e.candidate.start == note.start)
-                    .find(|e| e.candidate.pitch == note.pitch)
-                    .map_or(1., |e| e.onset_score);
+            if delay > GUITAR_CHORD_WINDOW {
+                let strength = onset_score(note, candidates);
                 let near = review::nearest(note.start, peaks)
                     .is_some_and(|p| (p.time - note.start).abs() < 0.035);
                 if delay > 0.075 && (strength >= 0.60 || count < 2 || near) {
@@ -298,7 +409,7 @@ pub(super) fn group_strings(
         if count >= 2
             && notes[first..first + count]
                 .iter()
-                .any(|n| n.pitch >= 40 && n.start > anchor + 0.025)
+                .any(|n| n.pitch >= 40 && n.start > anchor + GUITAR_CHORD_WINDOW)
         {
             let group = &mut notes[first..first + count];
             // Stay within the measured spread of the strings.
@@ -310,8 +421,71 @@ pub(super) fn group_strings(
             }
         }
     }
+    align_late_strings(notes, peaks, candidates);
 }
 
+fn onset_score(note: &PitchNote, candidates: &[PitchCandidateEvidence]) -> f32 {
+    let k = candidates.partition_point(|e| e.candidate.start < note.start);
+    candidates[k..]
+        .iter()
+        .take_while(|e| e.candidate.start == note.start)
+        .find(|e| e.candidate.pitch == note.pitch)
+        .map_or(1., |e| e.onset_score)
+}
+
+/// A rolled chord can straddle the mapper's 25 ms boundary. A pair of
+/// overlapping strings can share a stroke even in distorted audio where
+/// neither triggered the broadband detector. Longer rolls need a transient.
+fn align_late_strings(
+    notes: &mut [PitchNote],
+    peaks: &[review::Attack],
+    candidates: &[PitchCandidateEvidence],
+) {
+    let mut first = 0;
+    while first < notes.len() {
+        let anchor = notes[first].start;
+        // Use the mapper's 25 ms chord width. Never grow the anchor chord
+        // as we absorb late strings, or adjacent strums could chain together.
+        let chord_end =
+            first + notes[first..].partition_point(|n| n.start <= anchor + GUITAR_CHORD_WINDOW);
+        let mut next = chord_end;
+        let peak = review::nearest(anchor, peaks).filter(|p| (p.time - anchor).abs() <= 0.045);
+        while next < notes.len() && notes[next].start - anchor <= 0.100 {
+            let t = notes[next].start;
+            let end = next + notes[next..].partition_point(|n| n.start <= t + GUITAR_CHORD_WINDOW);
+            // Two overlapping notes within 50 ms can be one rolled dyad.
+            // For a longer roll require two ringing strings and a transient.
+            let short = notes[end - 1].start - anchor <= 0.050;
+            let sounding = notes[first..chord_end]
+                .iter()
+                .filter(|p| p.pitch >= 40 && p.end >= t + 0.025)
+                .take(2)
+                .count();
+            if sounding == 0 || (!short && (sounding < 2 || peak.is_none())) {
+                break;
+            }
+            // Keep the whole group if any string is independently picked.
+            if notes[next..end].iter().any(|n| {
+                n.start - anchor > 0.100
+                    || review::nearest(n.start, peaks).is_some_and(|p| {
+                        peak.is_none_or(|a| a.time != p.time) && (n.start - p.time).abs() <= 0.055
+                    })
+                    || onset_score(n, candidates) >= 0.75
+                    || notes[first..next].iter().any(|x| x.pitch == n.pitch)
+            }) {
+                break;
+            }
+            next = end;
+        }
+        if next > chord_end {
+            // Move the whole group together to keep starts sorted.
+            for note in &mut notes[first..next] {
+                note.start = anchor;
+            }
+        }
+        first = next;
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,6 +703,119 @@ mod tests {
         assert_eq!(starts(&raw), [0.19, 0.19, 0.76, 1.25]);
         raw.remove(3);
         assert_eq!(starts(&raw), [0.19, 0.19, 1.25]);
+    }
+
+    #[test]
+    fn fading_chord_crosses_model_windows_without_another_strum() {
+        let boundary = super::super::pitch_frame_seconds(3 * 142);
+        let mut raw = vec![
+            tone(0.2, boundary, 57, 0.8),
+            tone(0.21, 0.9, 64, 0.9),
+            tone(boundary, boundary + 0.6, 57, 0.24),
+            tone(boundary, boundary + 0.3, 69, 0.31),
+        ];
+        for e in &mut raw[2..] {
+            e.source = PitchCandidateSource::InferredFrameRise;
+            e.inferred_onset_score = 0.92;
+        }
+        for gain in [0.5, 0.05] {
+            let audio: Vec<_> = (0..6 * 11025)
+                .map(|i| {
+                    let t = i as f32 / 11025.;
+                    gain * (-0.55 * t).exp() * (std::f32::consts::TAU * 220. * t).sin()
+                })
+                .collect();
+            let joined = join_chord_tails(&raw, &[0.2], &[], &audio);
+            assert_eq!(joined.len(), 2);
+            assert_eq!(joined[0].candidate.end, boundary + 0.6);
+            assert_eq!(raw[0].candidate.end, boundary);
+
+            let pick = review::Attack {
+                time: boundary,
+                strength: 1.,
+            };
+            assert_eq!(
+                join_chord_tails(&raw, &[0.2, boundary], &[pick], &audio).len(),
+                4
+            );
+            let mut reentry = audio.clone();
+            for v in &mut reentry[(boundary * 11025.) as usize..] {
+                *v *= 3.;
+            }
+            assert_eq!(join_chord_tails(&raw, &[0.2], &[], &reentry).len(), 4);
+        }
+    }
+
+    #[test]
+    fn muted_chord_rejects_weak_release_but_preserves_a_quiet_change_on_the_beat() {
+        let mut raw = vec![
+            tone(0.4, 0.69, 50, 0.9),
+            tone(0.41, 0.69, 57, 0.85),
+            tone(0.7, 0.9, 49, 0.22),
+            tone(0.71, 0.86, 56, 0.24),
+        ];
+        let audio: Vec<_> = (0..11025)
+            .map(|i| {
+                let t = i as f32 / 11025.;
+                let gain = if t < 0.7 { 0.4 } else { 0.04 };
+                gain * (std::f32::consts::TAU * 220. * t).sin()
+            })
+            .collect();
+        assert_eq!(join_chord_tails(&raw, &[], &[], &audio).len(), 2);
+        assert_eq!(join_chord_tails(&raw[1..], &[], &[], &audio).len(), 3);
+        assert_eq!(join_chord_tails(&raw, &[], &[], &audio[..7000]).len(), 4);
+        let mut octave = raw.clone();
+        octave[1].candidate.pitch = 62;
+        assert_eq!(join_chord_tails(&octave, &[], &[], &audio).len(), 4);
+        raw.insert(0, tone(0.1, 0.3, 50, 0.8));
+        let beat = review::Attack {
+            time: 0.66,
+            strength: 1.,
+        };
+        assert_eq!(join_chord_tails(&raw, &[], &[beat], &audio).len(), 5);
+    }
+
+    #[test]
+    fn late_strings_share_one_transient_unless_independently_attacked() {
+        let mut raw = vec![
+            tone(0.2, 0.5, 50, 0.9),
+            tone(0.21, 0.6, 57, 0.85),
+            tone(0.25, 0.55, 62, 0.35),
+            tone(0.26, 0.5, 65, 0.4),
+            tone(0.34, 0.65, 69, 0.45),
+        ];
+        let peaks = [0.2, 0.25, 0.34].map(|time| review::Attack { time, strength: 1. });
+        let starts = |raw: &[PitchCandidateEvidence], peaks: &[_]| {
+            let mut notes: Vec<_> = raw.iter().map(|e| e.candidate.clone()).collect();
+            group_strings(&mut notes, &[], raw, peaks);
+            notes.into_iter().map(|n| n.start).collect::<Vec<_>>()
+        };
+        assert_eq!(starts(&raw, &peaks[..1]), [0.2, 0.2, 0.2, 0.2, 0.34]);
+        // With a second pick, the final weak string is 90 ms behind
+        // that pick. It must never chain back to the first chord.
+        assert_eq!(starts(&raw, &peaks[..2]), [0.2, 0.21, 0.25, 0.25, 0.25]);
+        // A third distinct pick must keep all three attacks.
+        assert_eq!(starts(&raw, &peaks), [0.2, 0.21, 0.25, 0.26, 0.34]);
+        raw[3].onset_score = 0.9;
+        assert_eq!(starts(&raw, &peaks[..1]), [0.2, 0.21, 0.25, 0.26, 0.34]);
+    }
+
+    #[test]
+    fn close_octaves_share_a_stroke_but_repeated_and_separate_picks_do_not() {
+        let mut raw = vec![tone(0.2, 0.45, 55, 0.65), tone(0.235, 0.51, 67, 0.62)];
+        let last_start = |raw: &[PitchCandidateEvidence], peaks: &[_]| {
+            let mut notes: Vec<_> = raw.iter().map(|e| e.candidate.clone()).collect();
+            group_strings(&mut notes, &[], raw, peaks);
+            notes[1].start
+        };
+        assert_eq!(last_start(&raw, &[]), 0.2);
+        let peaks = [0.2, 0.235].map(|time| review::Attack { time, strength: 1. });
+        assert_eq!(last_start(&raw, &peaks), 0.235);
+        raw[1].candidate.pitch = 55;
+        assert_eq!(last_start(&raw, &[]), 0.235);
+        raw[1].candidate.pitch = 67;
+        raw[0].candidate.end = 0.23;
+        assert_eq!(last_start(&raw, &[]), 0.235);
     }
 
     #[test]
