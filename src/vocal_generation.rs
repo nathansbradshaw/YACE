@@ -18,6 +18,8 @@ const WINDOW: usize = 2048;
 const HOP: usize = 220;
 #[path = "vocal_acoustics.rs"]
 mod acoustics;
+#[path = "vocal_swift_draft.rs"]
+pub mod swift_draft;
 pub const ALGORITHM: &str = "rust-yin-mcleod-v10; acoustic-recovery-and-note-boundaries-independent-of-lyrics; 22050Hz; centered2048; hop220; consensus0.55semitone; local-energy; anchored-YIN-period0.85; neural-YIN-score0.6-margin0.15-period0.75; SwiftF0-score0.8-stable3of5-period0.75; median5; high-accuracy-source-frame-cells-and-touching-same-pitch-subminimum-attack-coalescing; flagged-alternatives; no-transposition; source-time";
 pub const COMPARISON_ALGORITHM: &str = "rust-vocal-v10; DSP-supported-voicing; RMVPE-e6d0c1a; mel-HTK128-Hann1024-hop160-reflect; 30s-context1s; local-mean9bins-salience0.03; salience-weighted-note-centres49states-cost3.2-residual-cap4-floor0.1; model-context-at-most8DSP-hops-with-voicing-mask-restored; assembly-v3-source-frame-cells-touching-same-pitch-subminimum-attacks-and-lyric-independent-boundaries; source-time; no-voicing-deletion; no-key-or-scale-or-octave-folding";
 pub const NOTE_CELLS_ALGORITHM: &str = "rust-acoustic-note-cells-v1;immutable-input;nearest-integer-MIDI-at-output-only;source-cell-midpoints;no-smoothing;no-minimum-duration-pruning;short-notes-flagged;no-gap-fill;no-lyrics-in-boundaries;experimental-not-promoted";
@@ -429,6 +431,13 @@ pub(crate) fn validate_vocal_frame_evidence(
         "Invalid, missing, nonfinite or unordered vocal pitch frames"
     );
     Ok(())
+}
+
+// The two estimates may straddle a range boundary even when they agree
+// within 55 cents. Check the actual selected pitch before accepting it.
+fn consensus_pitch(yin: f64, mcleod: f64) -> Option<f64> {
+    let selected = (yin + mcleod) * 0.5;
+    ((35.5..84.5).contains(&yin) && (35.5..84.5).contains(&selected)).then_some(selected)
 }
 
 /// Normalized correlation at the proposed period. This recomputes acoustic
@@ -1019,9 +1028,9 @@ fn generate_pcm_cancellable(
                 let a = 69. + 12. * (y.frequency / 440.).log2();
                 let b = 69. + 12. * (m.frequency / 440.).log2();
                 if a.is_finite() && b.is_finite() && (a - b).abs() <= 0.55 {
-                    if (35.5..84.5).contains(&a) {
+                    if let Some(selected) = consensus_pitch(a, b) {
                         if frame.local_energy_active != Some(false) {
-                            frame.midi = Some((a + b) * 0.5);
+                            frame.midi = Some(selected);
                             frame.support = PitchSupport::Consensus;
                         }
                         // pitch-detection 0.3's YIN clarity transform can be
@@ -1165,7 +1174,15 @@ pub fn assemble_notes(
     policy: &Policy,
     issues: &mut Vec<Issue>,
 ) -> Result<NoteAssembly> {
-    assemble_note_policy(frames, duration, timing, words, policy, issues, false)
+    assemble_note_policy(
+        frames,
+        duration,
+        timing,
+        words,
+        policy,
+        issues,
+        AssemblyKind::Normal,
+    )
 }
 
 /// Research constructor for an already accepted acoustic contour. Every voiced
@@ -1187,7 +1204,22 @@ pub fn assemble_note_cells(
         policy.analysis_mode == AnalysisMode::HighAccuracy,
         "Complete acoustic cells require the explicit High accuracy source clock"
     );
-    assemble_note_policy(frames, duration, timing, words, policy, issues, true)
+    assemble_note_policy(
+        frames,
+        duration,
+        timing,
+        words,
+        policy,
+        issues,
+        AssemblyKind::Complete,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssemblyKind {
+    Normal,
+    Complete,
+    SwiftDraft,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1198,8 +1230,9 @@ fn assemble_note_policy(
     words: Option<&WordTimings>,
     policy: &Policy,
     issues: &mut Vec<Issue>,
-    complete: bool,
+    kind: AssemblyKind,
 ) -> Result<NoteAssembly> {
+    let complete = kind == AssemblyKind::Complete;
     policy.validate()?;
     TempoMap::new(timing.resolution, timing.offset, timing.tempos.clone())?;
     ensure!(
@@ -1241,6 +1274,11 @@ fn assemble_note_policy(
         )
     };
     let acoustic_boundaries = policy.analysis_mode == AnalysisMode::HighAccuracy;
+    let spans = if kind == AssemblyKind::SwiftDraft {
+        swift_draft::split_repeats(frames, spans, policy.minimum_note_seconds)
+    } else {
+        spans
+    };
     let mut chart = chart_from_spans(&spans, frames, None, timing, policy, issues)?;
     if complete {
         if let Some(chart) = &mut chart {
@@ -2174,6 +2212,133 @@ mod coverage_probes {
         assert_eq!(serde_json::to_value(&report.chart).unwrap(), notes);
     }
     use anyhow::Context;
+    #[test]
+    fn swift_draft_preserves_gaps_and_cannot_infer_pitch_from_words() {
+        let mut base = generate_pcm(
+            &sine(),
+            &"a".repeat(64),
+            &"b".repeat(64),
+            2.,
+            &TempoMap::constant(120.).unwrap(),
+            None,
+            None,
+            &Policy::default(),
+        )
+        .unwrap();
+        base.vocal_pitch = Some(swift_fixture());
+        for (i, f) in base.pitch_frames.iter_mut().enumerate() {
+            f.midi = None;
+            f.yin_midi = None;
+            f.mcleod_midi = None;
+            f.support = PitchSupport::Unspecified;
+            f.local_energy_active = Some(!(80..120).contains(&i));
+            f.local_rms = Some(if f.local_energy_active == Some(true) {
+                0.14
+            } else {
+                0.
+            });
+            f.rms = 0.14;
+        }
+        let draft = swift_draft::reconstruct(&base, &|| false).unwrap();
+        assert_eq!(draft.pitch_candidates.len(), 2);
+        assert!(draft.pitch_candidates.iter().all(|s| s.midi == 57));
+        assert!(draft.pitch_frames[80..120].iter().all(|f| f.midi.is_none()));
+        assert!(base.pitch_frames.iter().all(|f| f.midi.is_none()));
+        assert!(draft.note_evidence.iter().all(|e| e.uncertain));
+        assert!(swift_draft::reconstruct(&draft, &|| false).is_err());
+        assert!(swift_draft::reconstruct(&base, &|| true).is_err());
+        base.words = Some(words());
+        let sung = swift_draft::reconstruct(&base, &|| false).unwrap();
+        assert_eq!(
+            serde_json::to_value(&sung.pitch_candidates).unwrap(),
+            serde_json::to_value(&draft.pitch_candidates).unwrap()
+        );
+        for f in &mut base.vocal_pitch.as_mut().unwrap().frames {
+            f.confidence = 0.7;
+        }
+        let quiet = swift_draft::reconstruct(&base, &|| false).unwrap();
+        assert!(quiet.chart.is_none());
+        base.vocal_pitch.as_mut().unwrap().vocal_stem_sha256 = "c".repeat(64);
+        assert!(swift_draft::reconstruct(&base, &|| false).is_err());
+    }
+
+    #[test]
+    fn swift_draft_requires_a_dip_and_new_energy_between_repeated_syllables() {
+        let mut f = frames();
+        for x in &mut f {
+            x.local_rms = Some(0.1);
+        }
+        let span = PitchedSpan {
+            start_seconds: 0.1,
+            end_seconds: 1.,
+            midi: 57,
+            clarity: 0.7,
+        };
+        let split = |f: &[PitchFrame]| swift_draft::split_repeats(f, vec![span.clone()], 0.08);
+        assert_eq!(split(&f).len(), 1);
+        f[48].local_rms = Some(0.02);
+        f[49].local_rms = Some(0.02);
+        let s = split(&f);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].end_seconds, s[1].start_seconds);
+        assert_eq!(s[1].start_seconds, f[50].time_seconds);
+        for x in &mut f[50..] {
+            x.local_rms = Some(0.01);
+        }
+        assert_eq!(split(&f).len(), 1);
+    }
+
+    #[test]
+    fn swift_draft_checks_sustained_model_evidence_before_changing_octaves() {
+        let mut base = generate_pcm(
+            &sine(),
+            &"a".repeat(64),
+            &"b".repeat(64),
+            2.,
+            &TempoMap::constant(120.).unwrap(),
+            None,
+            None,
+            &Policy::default(),
+        )
+        .unwrap();
+        for f in &mut base.pitch_frames {
+            f.midi = Some(69.);
+            f.yin_midi = Some(69.);
+            f.mcleod_midi = Some(69.);
+            f.local_energy_active = Some(true);
+            f.rms = 0.14;
+            f.local_rms = Some(0.14);
+        }
+        base.vocal_pitch = Some(swift_fixture());
+        let corrected = swift_draft::reconstruct(&base, &|| false).unwrap();
+        assert_eq!(corrected.pitch_frames[100].midi, Some(57.));
+        assert_eq!(corrected.pitch_frames[100].yin_midi, Some(69.));
+        assert!(
+            corrected
+                .note_evidence
+                .iter()
+                .any(|e| e.uncertain && e.alternatives.contains(&69))
+        );
+        let model = base.vocal_pitch.as_mut().unwrap();
+        for f in &mut model.frames {
+            f.confidence = 0.35;
+        }
+        model.frames[62].confidence = 0.97;
+        let brief = swift_draft::reconstruct(&base, &|| false).unwrap();
+        assert_eq!(brief.pitch_frames[100].midi, Some(69.));
+        base.pitch_frames[40].time_seconds += 0.03;
+        assert!(swift_draft::reconstruct(&base, &|| false).is_err());
+    }
+
+    #[test]
+    fn consensus_checks_the_selected_pitch_at_both_range_boundaries() {
+        assert_eq!(consensus_pitch(84.37, 84.74), None);
+        assert_eq!(consensus_pitch(35.55, 35.35), None);
+        assert_eq!(consensus_pitch(84.25, 84.75), None);
+        assert_eq!(consensus_pitch(35.5, 35.5), Some(35.5));
+        assert_eq!(consensus_pitch(84.0, 84.5), Some(84.25));
+    }
+
     fn swift_fixture() -> crate::vocal_pitch::Evidence {
         crate::vocal_pitch::Evidence {
             version: 1,

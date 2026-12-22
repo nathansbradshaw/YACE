@@ -25,6 +25,16 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Task {
+    /// Build a separate experimental pitch draft from an existing Standard report.
+    SwiftDraft {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Write a standalone tempo and PART VOCALS MIDI instead of a JSON report.
+        #[arg(long)]
+        midi: bool,
+    },
     /// Run the same source-bound comparison as the editor, without changing notes.
     CheckProject {
         #[arg(long)]
@@ -951,6 +961,29 @@ fn sweep(corpus: &Path, evidence: &Path, output: &Path, smooth: bool, viterbi: b
 }
 fn main() -> Result<()> {
     match Args::parse().command {
+        Task::SwiftDraft {
+            input,
+            output,
+            midi,
+        } => {
+            let report: Generation = read(&input)?;
+            let draft =
+                chart_engine::vocal_generation::swift_draft::reconstruct(&report, &|| false)?;
+            if midi {
+                let clock = draft.timing.as_ref().context("Missing MIDI clock")?;
+                let chart = draft.chart.as_ref().context("No pitched notes to export")?;
+                let empty = chart_engine::midi::new_midi(clock, &Default::default())?;
+                let bytes = chart_engine::vocals::append_midi(&empty, chart)?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(output)?
+                    .write_all(&bytes)?;
+                Ok(())
+            } else {
+                write(&output, &draft)
+            }
+        }
         Task::CheckProject {
             project,
             model_dir,

@@ -62,6 +62,32 @@ Silence and passages with no acoustic pitch evidence remain gaps.
 
 ## Research tools
 
+### Recover dropped singing from a Standard report
+
+The experimental `swift-draft` command creates a separate draft for comparison.
+Use an original Standard generation JSON from this build with SwiftF0 evidence,
+local energy measurements and the original tempo map. Keep the original report
+for comparison. The command refuses existing output files.
+
+```sh
+cargo run --locked --no-default-features --bin vocal-pitch-lab -- swift-draft \
+  --input /private/standard.json --output /private/swift-draft.json
+cargo run --locked --no-default-features --bin vocal-pitch-lab -- swift-draft \
+  --input /private/standard.json --output /private/swift-draft.mid --midi
+```
+
+The draft uses local loudness and sustained SwiftF0 pitches to recover gaps.
+It checks octave disagreements, follows stable note centres and looks for a
+fresh attack between repeated syllables. It reattaches existing word timings
+after selecting notes. It does not transcribe missing lyrics. Listen for
+backing singers, instrument bleed, clipped releases and missing quiet notes.
+
+The MIDI contains only the tempo map and lead vocal part. Keep the JSON for
+review flags and detector alternatives. This experiment leaves Standard and
+High accuracy generation unchanged and has not passed the promotion protocol.
+
+### Other local research commands
+
 These commands run locally and keep heavier models outside Standard defaults.
 Use a private directory for audio, model weights, charts, lyrics and reports.
 Model pins are enforced before inference; downloads occur only with the explicit
