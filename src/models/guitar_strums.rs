@@ -65,16 +65,17 @@ pub(super) fn join_chord_tails(
     // Track distinct starts, ignoring the spread of a rolled chord.
     let mut previous = None::<f64>;
     let mut latest = None::<f64>;
-    for e in candidates {
+    for (index, e) in candidates.iter().enumerate() {
         let n = &e.candidate;
         let t = n.start;
         let pitch = n.pitch as usize;
+        let recovered = e.source == PitchCandidateSource::FrameRecovery;
+        let chord_age = if recovered { 0.060 } else { 0.080 };
         let i = picks.partition_point(|&p| p < t - 0.055);
         let regular = previous
             .zip(latest)
             .is_some_and(|(a, b)| ((t - b) - (b - a)).abs() <= 0.040);
-        if !regular
-            && n.pitch >= 40
+        if n.pitch >= 40
             && e.onset_score < 0.70
             && picks.get(i).is_none_or(|&p| p > t + 0.055)
             && last
@@ -82,14 +83,14 @@ pub(super) fn join_chord_tails(
                 .flatten()
                 .filter(|&&k| {
                     let x = &kept[k].candidate;
-                    x.pitch >= 40 && x.start <= t - 0.080 && x.end >= t
+                    x.pitch >= 40 && x.start <= t - chord_age && x.end >= t
                 })
                 .take(2)
                 .count()
                 == 2
         {
             let current = strength(t);
-            if let Some(k) = last[pitch] {
+            if !regular && let Some(k) = last[pitch] {
                 let prev = &mut kept[k].candidate;
                 // A later pick can leave the old pitch ringing underneath
                 // it. Returning to that pitch is a new event, as in a trill.
@@ -105,15 +106,33 @@ pub(super) fn join_chord_tails(
                     continue;
                 }
             }
-            // A weak recovered string without a transient can also appear mid-chord.
-            if current == 0.
-                && e.source == PitchCandidateSource::FrameRecovery
-                && e.inferred_onset_score < 0.40
+            // Only consider weak, isolated starts. Preserve simultaneous
+            // strings and returns to a previously sounding pitch.
+            // A regular gap alone is not evidence of a pick. For a small
+            // transient, check the actual partial against the audio as well.
+            let weak = (recovered && e.onset_score < 0.40)
+                || (e.source == PitchCandidateSource::NetworkOnset
+                    && e.onset_score < 0.60
+                    && n.confidence < 0.50);
+            if weak
+                && last[pitch].is_none_or(|k| kept[k].candidate.end < t)
+                && (current == 0.
+                    || latest
+                        .and_then(|s| {
+                            review::nearest(s, peaks).filter(|p| (p.time - s).abs() <= 0.045)
+                        })
+                        .is_some_and(|p| current < 0.25 * p.strength))
+                && (index == 0 || t - candidates[index - 1].candidate.start > 0.025)
+                && candidates
+                    .get(index + 1)
+                    .is_none_or(|next| next.candidate.start - t > 0.025)
+                && ((current == 0. && recovered && e.inferred_onset_score < 0.40)
+                    || super::already_ringing(audio, n))
             {
                 continue;
             }
         }
-        if latest.is_none_or(|b| t - b > 0.060) {
+        if n.pitch >= 40 && latest.is_none_or(|b| t - b > 0.060) {
             previous = latest;
             latest = Some(t);
         }
@@ -372,6 +391,61 @@ mod tests {
         assert_eq!(join_chord_tails(&raw, &[], &[], &[]).len(), 2);
         assert_eq!(join_chord_tails(&raw[1..], &[], &[], &[]).len(), 2);
         assert_eq!(join_chord_tails(&raw, &[], &peaks, &[]).len(), 3);
+    }
+
+    #[test]
+    fn a_weak_frame_on_the_beat_still_needs_pick_evidence() {
+        let mut raw = vec![
+            tone(0.1, 0.25, 57, 0.9),
+            tone(0.3, 0.7, 57, 0.8),
+            tone(0.31, 0.7, 62, 0.85),
+            tone(0.5, 0.6, 69, 0.2),
+        ];
+        assert_eq!(join_chord_tails(&raw, &[], &[], &[]).len(), 3);
+        raw.push(tone(0.51, 0.8, 65, 0.85));
+        assert_eq!(join_chord_tails(&raw, &[], &[], &[]).len(), 5);
+    }
+
+    #[test]
+    fn a_soft_pick_can_renew_a_ringing_partial() {
+        let raw = [
+            tone(0.2, 0.8, 57, 0.85),
+            tone(0.21, 0.75, 62, 0.82),
+            tone(0.5, 0.7, 69, 0.25),
+        ];
+        let mut peaks = [
+            review::Attack {
+                time: 0.2,
+                strength: 100.,
+            },
+            review::Attack {
+                time: 0.5,
+                strength: 15.,
+            },
+        ];
+        let mut audio: Vec<_> = (0..11025)
+            .map(|i| (std::f32::consts::TAU * 440. * i as f32 / 11025.).sin() * 0.2)
+            .collect();
+        let count = |peaks: &[_], audio: &[_]| join_chord_tails(&raw, &[0.2], peaks, audio).len();
+        assert_eq!(count(&peaks, &audio), 2);
+        for x in &mut audio[5513..] {
+            *x *= 3.;
+        }
+        assert_eq!(count(&peaks, &audio), 3);
+        // A louder transient next to the initial pick must not inflate its strength.
+        peaks[1].strength = 35.;
+        let nearby = [
+            review::Attack {
+                time: 0.17,
+                strength: 200.,
+            },
+            peaks[0].clone(),
+            peaks[1].clone(),
+        ];
+        for x in &mut audio[5513..] {
+            *x /= 3.;
+        }
+        assert_eq!(count(&nearby, &audio), 3);
     }
 
     #[test]
