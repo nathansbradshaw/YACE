@@ -9,12 +9,24 @@ const PICK_DEBOUNCE: f64 = 0.140;
 
 /// Use the same 22.05 kHz spectra as the transient detector. A transient
 /// during a long decay can be tiny relative to the sound already present.
-pub(super) fn attacks(audio: &[f32], picks: &mut Vec<f64>) -> Vec<review::Attack> {
+pub(super) fn attacks(audio: &[f32], picks: &mut Vec<f64>) -> (Vec<review::Attack>, Vec<bool>) {
     // Six 220-sample hops span about 60 ms. Compare both magnitude and
     // energy so a narrow overtone or broadband hiss alone isn't a pick.
     let mut history = [[0f32; 256]; 6];
     let mut renewed = Vec::new();
+    let mut bands = [[0f32; 8]; 6];
+    let mut frames = Vec::new();
     let peaks = review::attacks_with_spectra(audio, |bins| {
+        // Eight expanding bands from about 65 Hz to 5.5 kHz.
+        bands.rotate_left(1);
+        for (k, range) in [3, 7, 12, 20, 32, 53, 95, 165, 256].windows(2).enumerate() {
+            bands[5][k] = bins[range[0]..range[1]].iter().map(|z| z.norm_sqr()).sum();
+        }
+        let i = frames.len();
+        if i >= 6 {
+            frames[i - 1] = fresh_attack(&bands);
+        }
+        frames.push(true);
         let previous = &mut history[renewed.len() % 6];
         let (mut rise, mut total, mut power_rise, mut power) = (0., 0., 0., 0.);
         for bin in 3..256 {
@@ -40,7 +52,124 @@ pub(super) fn attacks(audio: &[f32], picks: &mut Vec<f64>) -> Vec<review::Attack
             picks.push(peak.time);
         }
     }
-    peaks
+    (peaks, frames)
+}
+
+// Compare two 20 ms windows 40 ms apart. A new pick may show up as
+// overall power, a broad rise, or a quieter burst in the upper strings.
+fn fresh_attack(history: &[[f32; 8]; 6]) -> bool {
+    let (mut prior, mut total, mut rising, mut bright) = (0., 0., 0, 0);
+    for (k, &first) in history[0].iter().enumerate() {
+        let a = first + history[1][k];
+        let b = history[4][k] + history[5][k];
+        prior += a;
+        total += b;
+        rising += usize::from(b > 1.5 * a);
+        bright += usize::from(k >= 4 && b > 1.8 * a);
+    }
+    (total - prior) > 0.35 * total.max(1e-10) || rising >= 3 || bright >= 2
+}
+
+fn has_attack(frames: &[bool], time: f64) -> bool {
+    let center = (time * 22050. / 220.).round() as usize;
+    // Leave attacks at the recording edges alone.
+    center < 5 || center + 4 > frames.len() || frames[center - 5..center + 4].contains(&true)
+}
+
+fn transient_strength(peaks: &[review::Attack], time: f64) -> f32 {
+    let first = peaks.partition_point(|p| p.time < time - 0.045);
+    peaks[first..]
+        .iter()
+        .take_while(|p| p.time <= time + 0.045)
+        .map(|p| p.strength)
+        .fold(0f32, f32::max)
+}
+
+// A soft first strum can lead into two louder ones. Only protect a
+// regular run of consecutive transients, within about one and a half
+// 10 ms analysis hops of equal spacing.
+fn starts_regular_run(peaks: &[review::Attack], time: f64) -> bool {
+    let i = peaks.partition_point(|p| p.time < time - 0.025);
+    let Some([first, second, third, ..]) = peaks.get(i..) else {
+        return false;
+    };
+    let gap = second.time - first.time;
+    first.time <= time + 0.025
+        && (0.1..0.65).contains(&gap)
+        && (third.time - second.time - gap).abs() < 0.015
+}
+
+// Only question isolated, weak onsets over two still-sounding strings.
+// Keep raw model evidence intact for transcription review.
+pub(super) fn resolve_overlaps(
+    notes: &[PitchCandidateEvidence],
+    picks: &[f64],
+    peaks: &[review::Attack],
+    frames: &[bool],
+) -> Vec<PitchCandidateEvidence> {
+    let mut anchor = None::<f64>;
+    let mut out = Vec::<PitchCandidateEvidence>::with_capacity(notes.len());
+    let mut last = [None::<usize>; 256];
+    let mut remaining = notes;
+    while let Some(e) = remaining.first() {
+        let n = &e.candidate;
+        let t = n.start;
+        let (group, next) =
+            remaining.split_at(remaining.partition_point(|x| x.candidate.start <= t + 0.025));
+        remaining = next;
+        let pick = picks.partition_point(|&p| p <= t - 0.055);
+        if group.len() == 1
+            && n.pitch >= 40
+            && e.source != PitchCandidateSource::FrameRecovery
+            && e.onset_score < 0.60
+            && n.confidence < 0.55
+            && next.first().is_none_or(|x| x.candidate.start > t + 0.055)
+            && picks.get(pick).is_none_or(|&p| p >= t + 0.055)
+            && !has_attack(frames, t)
+            && !starts_regular_run(peaks, t)
+            && anchor.is_some_and(|s| {
+                t - s > PICK_DEBOUNCE
+                    && transient_strength(peaks, t) < 0.30 * transient_strength(peaks, s)
+            })
+            && last
+                .iter()
+                .flatten()
+                .filter(|&&k| {
+                    let prev = &out[k].candidate;
+                    prev.pitch >= 40 && prev.start <= t - 0.075 && prev.end >= t - 0.015
+                })
+                .take(2)
+                .count()
+                == 2
+        {
+            if let Some(k) = last[n.pitch as usize]
+                && out[k].candidate.end + 0.025 >= t
+            {
+                let prev = &mut out[k].candidate;
+                // A quiet middle pick in a run on one string can be
+                // much weaker than the chord that started the run.
+                let repeated = next
+                    .iter()
+                    .take_while(|x| x.candidate.start <= t + 0.65)
+                    .find(|x| x.candidate.pitch == n.pitch)
+                    .is_some_and(|x| ((x.candidate.start - t) - (t - prev.start)).abs() < 0.065);
+                if !repeated {
+                    prev.end = prev.end.max(n.end);
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        if group.iter().any(|x| x.candidate.pitch >= 40) && anchor.is_none_or(|s| t - s > 0.060) {
+            anchor = Some(t);
+        }
+        for x in group {
+            last[x.candidate.pitch as usize] = Some(out.len());
+            out.push(x.clone());
+        }
+    }
+    out
 }
 
 // Pitch analysis uses 11.025 kHz mono audio on both clients.
@@ -140,14 +269,7 @@ pub(super) fn join_chord_tails(
 ) -> Vec<PitchCandidateEvidence> {
     let mut kept: Vec<PitchCandidateEvidence> = Vec::with_capacity(candidates.len());
     let mut last = [None::<usize>; 256];
-    let strength = |time: f64| {
-        let first = peaks.partition_point(|p| p.time < time - 0.045);
-        peaks[first..]
-            .iter()
-            .take_while(|p| p.time <= time + 0.045)
-            .map(|p| p.strength)
-            .fold(0f32, f32::max)
-    };
+    let strength = |time| transient_strength(peaks, time);
     // A quiet beat can be part of the same regular strumming pattern.
     // Track distinct starts, ignoring the spread of a rolled chord.
     let mut previous = None::<f64>;
@@ -819,6 +941,53 @@ mod tests {
     }
 
     #[test]
+    fn weak_split_extends_a_chord_but_a_fresh_or_regular_pick_survives() {
+        let mut raw = vec![
+            tone(0.2, 0.5, 52, 0.8),
+            tone(0.2, 0.9, 59, 0.8),
+            tone(0.5, 0.8, 52, 0.55),
+        ];
+        raw[2].candidate.confidence = 0.42;
+        let peaks = [
+            review::Attack {
+                time: 0.2,
+                strength: 100.,
+            },
+            review::Attack {
+                time: 0.5,
+                strength: 15.,
+            },
+        ];
+        let mut frames = [false; 120];
+        let held = resolve_overlaps(&raw, &[], &peaks, &frames);
+        assert_eq!(held.len(), 2);
+        assert_eq!(held[0].candidate.end, 0.8);
+        assert_eq!(raw[0].candidate.end, 0.5);
+        assert_eq!(resolve_overlaps(&raw, &[0.5], &peaks, &frames).len(), 3);
+        let mut run = peaks.to_vec();
+        run.extend([0.72, 0.95].map(|time| review::Attack {
+            time,
+            strength: 96.,
+        }));
+        assert_eq!(resolve_overlaps(&raw, &[], &run, &frames).len(), 3);
+        run[3].time = 1.04;
+        assert_eq!(resolve_overlaps(&raw, &[], &run, &frames).len(), 2);
+        frames[50] = true;
+        assert_eq!(resolve_overlaps(&raw, &[], &peaks, &frames).len(), 3);
+        frames[50] = false;
+        raw.push(tone(0.8, 1., 52, 0.85));
+        assert_eq!(resolve_overlaps(&raw, &[], &peaks, &frames).len(), 4);
+    }
+    #[test]
+    fn treble_pick_over_a_sustained_chord() {
+        let mut history = [[1.; 8]; 6];
+        assert!(!fresh_attack(&history));
+        history[5][7] = 3.;
+        assert!(!fresh_attack(&history));
+        history[5][6] = 3.;
+        assert!(fresh_attack(&history));
+    }
+    #[test]
     fn two_picked_chords_with_ringing_and_gain_changes() {
         for gain in [0.05, 0.5] {
             let pcm: Vec<f32> = (0..66150)
@@ -834,7 +1003,8 @@ mod tests {
                 })
                 .collect();
             let mut picks = Vec::new();
-            attacks(&pcm, &mut picks);
+            let (_, frames) = attacks(&pcm, &mut picks);
+            assert!(has_attack(&frames, 1.6));
             assert_eq!(picks.len(), 2);
             for (p, t) in picks.iter().zip([0.2, 1.6]) {
                 assert!((p - t).abs() < 0.025);

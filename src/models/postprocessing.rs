@@ -279,7 +279,7 @@ pub fn guitar_from_activations_configured(
         pitch_audio,
         40..=88,
         settings,
-        transients.as_deref(),
+        transients.as_ref().map(|(peaks, _)| peaks.as_slice()),
     );
     let (diagnostics, proposed, polyphonic_notes) =
         if source == crate::mapping::GuitarSource::Guitar {
@@ -293,22 +293,26 @@ pub fn guitar_from_activations_configured(
             (Default::default(), Vec::new(), Vec::new())
         };
     let mut candidates = short.candidates;
-    candidates.extend(proposed);
-    candidates.sort_by(|a, b| {
-        a.candidate
-            .start
-            .total_cmp(&b.candidate.start)
-            .then(a.candidate.pitch.cmp(&b.candidate.pitch))
-    });
     let duration = activations.audio.len() as f64 / 22050.;
-    let notes = if let Some(peaks) = transients {
-        let linked = guitar_strums::join_chord_tails(&candidates, &picks, &peaks, pitch_audio);
+    let mut notes = if let Some((peaks, frames)) = transients {
+        let resolved = guitar_strums::resolve_overlaps(&candidates, &picks, &peaks, &frames);
+        let linked = guitar_strums::join_chord_tails(&resolved, &picks, &peaks, pitch_audio);
         let mut notes = guitar_strums::arrange(&linked, &picks, duration);
         guitar_strums::group_strings(&mut notes, &picks, &candidates, &peaks);
         notes
     } else {
         guitar_strums::arrange(&candidates, &picks, duration)
     };
+    // Polyphonic recovery already excluded nearby attacks. Its evidence
+    // requires the exact confirmed note, including its start and end.
+    if !proposed.is_empty() {
+        let order =
+            |a: &PitchNote, b: &PitchNote| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch));
+        notes.extend(proposed.iter().map(|e| e.candidate.clone()));
+        notes.sort_by(order);
+        candidates.extend(proposed);
+        candidates.sort_by(|a, b| order(&a.candidate, &b.candidate));
+    }
     GuitarPitchInference {
         notes,
         candidates,
